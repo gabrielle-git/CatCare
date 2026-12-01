@@ -1,14 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { ListFilter, Search } from "lucide-react";
+import { loadMoreFamilyHistory } from "@/app/(app)/historico/actions";
 import { TimelineList } from "@/components/timeline-list";
 import {
   FAMILY_HISTORY_TYPE_OPTIONS,
   familyHistoryHasAdvancedFilters,
   familyHistoryHref,
-  filterFamilyHistoryItems,
   resolveFamilyHistoryFilters,
   type FamilyHistoryFilters,
   type FamilyHistoryTypeFilter,
@@ -18,6 +18,14 @@ import type { TimelineItem } from "@/types/database";
 
 type PetOption = { id: string; name: string };
 
+function itemKey(item: TimelineItem) {
+  return `${item.source}:${item.id}`;
+}
+
+/**
+ * Parent remounts this panel (via `key`) whenever URL filters change, so local
+ * pagination/search draft state resets without syncing setState inside effects.
+ */
 export function FamilyHistoryPanel({
   items,
   pets,
@@ -26,6 +34,8 @@ export function FamilyHistoryPanel({
   initialFrom,
   initialTo,
   initialType,
+  initialCursor,
+  initialHasMore,
 }: {
   items: TimelineItem[];
   pets: PetOption[];
@@ -34,10 +44,13 @@ export function FamilyHistoryPanel({
   initialFrom?: string | null;
   initialTo?: string | null;
   initialType?: string | null;
+  initialCursor?: string | null;
+  initialHasMore?: boolean;
 }) {
   const router = useRouter();
   const pathname = usePathname();
   const today = todayIsoDate();
+  const [isPending, startTransition] = useTransition();
 
   const filters = useMemo(
     () =>
@@ -53,10 +66,10 @@ export function FamilyHistoryPanel({
   const advancedOpenDefault = familyHistoryHasAdvancedFilters(filters);
   const [filtersOpen, setFiltersOpen] = useState(advancedOpenDefault);
   const [draftQ, setDraftQ] = useState(filters.q);
-
-  useEffect(() => {
-    setDraftQ(filters.q);
-  }, [filters.q]);
+  const [loadedItems, setLoadedItems] = useState(items);
+  const [cursor, setCursor] = useState(initialCursor ?? null);
+  const [hasMore, setHasMore] = useState(Boolean(initialHasMore));
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const persist = useCallback(
     (next: FamilyHistoryFilters) => {
@@ -79,18 +92,55 @@ export function FamilyHistoryPanel({
     [pets],
   );
 
-  const filtered = useMemo(
-    () => filterFamilyHistoryItems(items, filters, petNames),
-    [items, filters, petNames],
-  );
-
   const returnTo = familyHistoryHref(filters, pathname || "/historico");
   const hasAdvanced = familyHistoryHasAdvancedFilters(filters);
   const hasActiveQuery = Boolean(filters.q);
-  const resultLabel =
-    hasAdvanced || hasActiveQuery
-      ? `${filtered.length} resultado${filtered.length === 1 ? "" : "s"}`
-      : `${filtered.length} registro${filtered.length === 1 ? "" : "s"}`;
+  const resultLabel = (() => {
+    const noun =
+      hasAdvanced || hasActiveQuery
+        ? `resultado${loadedItems.length === 1 ? "" : "s"}`
+        : `registro${loadedItems.length === 1 ? "" : "s"}`;
+    if (hasMore && loadedItems.length === 0) {
+      return "Nenhum resultado neste trecho · continue a busca no histórico";
+    }
+    if (hasMore) {
+      return `${loadedItems.length}+ ${noun} · role para carregar mais`;
+    }
+    return `${loadedItems.length} ${noun}`;
+  })();
+
+  const emptyText =
+    hasMore && loadedItems.length === 0
+      ? "Ainda há histórico por examinar com essa busca."
+      : "Nenhum cuidado encontrado com essa busca.";
+
+  const loadMoreLabel =
+    isPending ? "Carregando…" : loadedItems.length === 0 ? "Continuar busca" : "Carregar mais";
+
+  const onLoadMore = () => {
+    if (!hasMore || !cursor || isPending) return;
+    setLoadError(null);
+    startTransition(async () => {
+      const result = await loadMoreFamilyHistory({
+        cursor,
+        q: filters.q,
+        from: filters.from,
+        to: filters.to,
+        type: filters.type,
+      });
+      if (!result.ok) {
+        setLoadError(result.error);
+        return;
+      }
+      setLoadedItems((prev) => {
+        const seen = new Set(prev.map(itemKey));
+        const appended = result.items.filter((item) => !seen.has(itemKey(item)));
+        return [...prev, ...appended];
+      });
+      setCursor(result.nextCursor);
+      setHasMore(result.hasMore);
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -223,8 +273,8 @@ export function FamilyHistoryPanel({
       <p className="px-1 text-[11px] text-[var(--muted)]">{resultLabel}</p>
 
       <TimelineList
-        items={filtered}
-        emptyText="Nenhum cuidado encontrado com essa busca."
+        items={loadedItems}
+        emptyText={emptyText}
         editable={editable}
         returnTo={returnTo}
         filterMode="all"
@@ -233,6 +283,32 @@ export function FamilyHistoryPanel({
         showTypeFilters={false}
         showResultCount={false}
       />
+
+      {loadError ? (
+        <div className="rounded-[16px] border border-[var(--border)] bg-white px-4 py-3 text-sm text-[var(--muted)]">
+          <p>{loadError}</p>
+          <button
+            type="button"
+            onClick={onLoadMore}
+            className="focus-ring mt-2 text-[12px] font-bold text-[var(--lavender-strong)]"
+          >
+            Tentar de novo
+          </button>
+        </div>
+      ) : null}
+
+      {hasMore ? (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={onLoadMore}
+            disabled={isPending || !cursor}
+            className="focus-ring rounded-full border border-[var(--border)] bg-white px-4 py-2.5 text-[12px] font-bold text-[var(--lavender-strong)] disabled:opacity-60"
+          >
+            {loadMoreLabel}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

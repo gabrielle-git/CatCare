@@ -1,5 +1,16 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { WeightChartPoint } from "@/components/weight-chart";
+import {
+  FAMILY_HISTORY_PAGE_SIZE,
+  civilDateRangeBounds,
+  compareTimelineItemsDesc,
+  familyHistoryItemMatchesFilters,
+  isTimelineItemAfterCursor,
+  timelineItemCursor,
+  type FamilyHistoryCursor,
+  type FamilyHistoryFilters,
+  type FamilyHistoryTypeFilter,
+} from "@/lib/family-history";
 import { formatWeight } from "@/lib/format";
 import type { RecordSource } from "@/types/database";
 import { recordKindFromHealth, recordKindFromNeonatal } from "@/lib/record-form";
@@ -366,6 +377,301 @@ export async function listHouseholdPreventiveDoses(supabase: SupabaseClient, hou
 
 export function listHouseholdTimeline(supabase: SupabaseClient, householdId: string, limit = 12) {
   return loadTimeline(supabase, "household_id", householdId, limit);
+}
+
+export type HouseholdHistoryPage = {
+  items: TimelineItem[];
+  nextCursor: FamilyHistoryCursor | null;
+  hasMore: boolean;
+};
+
+function historySourcesForType(type: FamilyHistoryTypeFilter): RecordSource[] {
+  if (type === "all") return ["weight", "health", "neonatal", "feeding"];
+  if (type === "weight") return ["weight", "neonatal"];
+  if (type === "feeding") return ["feeding", "neonatal"];
+  if (type === "urine" || type === "stool" || type === "temperature") return ["neonatal"];
+  if (type === "observation") return ["neonatal", "health"];
+  if (type === "other") return ["health"];
+  return ["health"];
+}
+
+function applyTimeBounds<T extends { gte: (c: string, v: string) => T; lte: (c: string, v: string) => T }>(
+  query: T,
+  column: string,
+  bounds: { gte?: string; lte?: string },
+): T {
+  let next = query;
+  if (bounds.gte) next = next.gte(column, bounds.gte);
+  if (bounds.lte) next = next.lte(column, bounds.lte);
+  return next;
+}
+
+/**
+ * Push cursor past already-returned rows for one source table.
+ * Tie-break matches compareTimelineItemsDesc: occurred_at DESC → source ASC → id ASC.
+ */
+function applySourceCursorFilter<
+  T extends {
+    lt: (c: string, v: string) => T;
+    lte: (c: string, v: string) => T;
+    or: (filters: string) => T;
+  },
+>(query: T, column: string, source: RecordSource, cursor: FamilyHistoryCursor | null | undefined): T {
+  if (!cursor) return query;
+  if (source < cursor.source) {
+    // Same timestamp already emitted for earlier sources; keep strictly older times.
+    return query.lt(column, cursor.occurred_at);
+  }
+  if (source > cursor.source) {
+    // Later sources at the cursor timestamp are still pending.
+    return query.lte(column, cursor.occurred_at);
+  }
+  // Same source: older times, or same time with id after the cursor (id ASC).
+  // Quote filter values — ISO timestamps contain `:` which PostgREST treats as reserved.
+  const t = `"${cursor.occurred_at}"`;
+  const id = `"${cursor.id}"`;
+  return query.or(`${column}.lt.${t},and(${column}.eq.${t},id.gt.${id})`);
+}
+
+type HistoryBatch = {
+  items: TimelineItem[];
+  /** True when at least one source returned a full page (more rows may exist). */
+  reachedLimit: boolean;
+};
+
+async function loadHouseholdHistoryBatch(
+  supabase: SupabaseClient,
+  householdId: string,
+  filters: FamilyHistoryFilters,
+  cursor: FamilyHistoryCursor | null | undefined,
+  batchSize: number,
+): Promise<HistoryBatch> {
+  const bounds = civilDateRangeBounds(filters.from, filters.to);
+  const sources = new Set(historySourcesForType(filters.type));
+  const tasks: Promise<{ items: TimelineItem[]; reachedLimit: boolean }>[] = [];
+
+  if (sources.has("weight")) {
+    tasks.push(
+      (async () => {
+        let query = supabase
+          .from("weight_records")
+          .select("*")
+          .eq("household_id", householdId)
+          .order("measured_at", { ascending: false })
+          .order("id", { ascending: true })
+          .limit(batchSize);
+        query = applyTimeBounds(query, "measured_at", bounds);
+        query = applySourceCursorFilter(query, "measured_at", "weight", cursor);
+        const { data, error } = await query;
+        if (error) throw error;
+        const rows = (data ?? []) as WeightRecord[];
+        return { items: rows.map(mapWeight), reachedLimit: rows.length >= batchSize };
+      })(),
+    );
+  }
+
+  if (sources.has("health")) {
+    tasks.push(
+      (async () => {
+        let query = supabase
+          .from("health_records")
+          .select("*")
+          .eq("household_id", householdId)
+          .order("occurred_at", { ascending: false })
+          .order("id", { ascending: true })
+          .limit(batchSize);
+        query = applyTimeBounds(query, "occurred_at", bounds);
+        query = applySourceCursorFilter(query, "occurred_at", "health", cursor);
+        if (filters.type === "hygiene") query = query.eq("type", "hygiene");
+        else if (filters.type === "observation") query = query.eq("type", "other");
+        else if (filters.type === "other") query = query.eq("type", "other");
+        else if (
+          filters.type !== "all" &&
+          filters.type !== "weight" &&
+          filters.type !== "feeding" &&
+          filters.type !== "urine" &&
+          filters.type !== "stool" &&
+          filters.type !== "temperature"
+        ) {
+          query = query.eq("type", filters.type);
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        const rows = (data ?? []) as HealthRecord[];
+        const attachmentCounts = await loadHealthAttachmentCounts(
+          supabase,
+          rows.map((row) => row.id),
+        );
+        return {
+          items: rows.map((row) => mapHealth(row, attachmentCounts.get(row.id) ?? 0)),
+          reachedLimit: rows.length >= batchSize,
+        };
+      })(),
+    );
+  }
+
+  if (sources.has("neonatal")) {
+    tasks.push(
+      (async () => {
+        let query = supabase
+          .from("neonatal_records")
+          .select("*")
+          .eq("household_id", householdId)
+          .order("occurred_at", { ascending: false })
+          .order("id", { ascending: true })
+          .limit(batchSize);
+        query = applyTimeBounds(query, "occurred_at", bounds);
+        query = applySourceCursorFilter(query, "occurred_at", "neonatal", cursor);
+        if (filters.type === "feeding") query = query.eq("type", "feeding");
+        else if (filters.type === "weight") query = query.eq("type", "weight");
+        else if (filters.type === "urine" || filters.type === "stool" || filters.type === "temperature") {
+          query = query.eq("type", filters.type);
+        } else if (filters.type === "observation") {
+          query = query.eq("type", "observation");
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        const rows = (data ?? []) as NeonatalRecord[];
+        return { items: rows.map(mapNeonatal), reachedLimit: rows.length >= batchSize };
+      })(),
+    );
+  }
+
+  if (sources.has("feeding")) {
+    tasks.push(
+      (async () => {
+        const { data: pets, error: petsError } = await supabase
+          .from("pets")
+          .select("id")
+          .eq("household_id", householdId)
+          .is("archived_at", null);
+        if (petsError) throw petsError;
+        const petIds = (pets ?? []).map((pet) => pet.id as string);
+        if (petIds.length === 0) return { items: [] as TimelineItem[], reachedLimit: false };
+
+        let query = supabase
+          .from("feeding_sessions")
+          .select("*")
+          .in("pet_id", petIds)
+          .order("occurred_at", { ascending: false })
+          .order("id", { ascending: true })
+          .limit(batchSize);
+        query = applyTimeBounds(query, "occurred_at", bounds);
+        query = applySourceCursorFilter(query, "occurred_at", "feeding", cursor);
+        const { data: sessions, error } = await query;
+        if (error) throw error;
+        const sessionRows = (sessions ?? []) as FeedingSession[];
+        if (sessionRows.length === 0) return { items: [] as TimelineItem[], reachedLimit: false };
+        const sessionIds = sessionRows.map((row) => row.id);
+        const { data: items, error: itemsError } = await supabase
+          .from("feeding_items")
+          .select("*")
+          .in("session_id", sessionIds);
+        if (itemsError) throw itemsError;
+        const itemsBySession = new Map<string, FeedingItem[]>();
+        for (const item of (items ?? []) as FeedingItem[]) {
+          const list = itemsBySession.get(item.session_id) ?? [];
+          list.push(item);
+          itemsBySession.set(item.session_id, list);
+        }
+        return {
+          items: sessionRows.map((session) => mapFeedingSession(session, itemsBySession.get(session.id) ?? [])),
+          reachedLimit: sessionRows.length >= batchSize,
+        };
+      })(),
+    );
+  }
+
+  const parts = await Promise.all(tasks);
+  return {
+    items: parts.flatMap((part) => part.items).sort(compareTimelineItemsDesc),
+    reachedLimit: parts.some((part) => part.reachedLimit),
+  };
+}
+
+/**
+ * Cursor-paginated household history for `/historico`.
+ * Period/type are pushed to SQL where possible; search is applied while scanning the
+ * ordered stream so matches outside the first page remain reachable.
+ * Does not replace `listHouseholdTimeline` used by Home / neonatal / other callers.
+ */
+export async function listHouseholdHistoryPage(
+  supabase: SupabaseClient,
+  householdId: string,
+  filters: FamilyHistoryFilters,
+  options?: {
+    cursor?: FamilyHistoryCursor | null;
+    limit?: number;
+    petNames?: Record<string, string> | Map<string, string>;
+  },
+): Promise<HouseholdHistoryPage> {
+  const pageSize = options?.limit ?? FAMILY_HISTORY_PAGE_SIZE;
+  const batchSize = Math.max(pageSize * 3, 100);
+  // Text search walks the ordered stream; allow a wider scan than filter-only pages.
+  const maxBatches = filters.q ? 200 : 40;
+  const matched: TimelineItem[] = [];
+  let exclusiveAfter: FamilyHistoryCursor | null = options?.cursor ?? null;
+  let scanEnd: FamilyHistoryCursor | null = exclusiveAfter;
+  let batches = 0;
+  let exhausted = false;
+  let reachedLimit = false;
+
+  while (matched.length <= pageSize && batches < maxBatches) {
+    batches += 1;
+    const batch = await loadHouseholdHistoryBatch(
+      supabase,
+      householdId,
+      filters,
+      exclusiveAfter,
+      batchSize,
+    );
+    if (batch.items.length === 0) {
+      exhausted = true;
+      reachedLimit = false;
+      break;
+    }
+
+    const fresh = exclusiveAfter
+      ? batch.items.filter((item) => isTimelineItemAfterCursor(item, exclusiveAfter!))
+      : batch.items;
+    if (fresh.length === 0) {
+      exhausted = true;
+      reachedLimit = false;
+      break;
+    }
+
+    for (const item of fresh) {
+      if (!familyHistoryItemMatchesFilters(item, filters, options?.petNames)) continue;
+      matched.push(item);
+      if (matched.length > pageSize) break;
+    }
+
+    exclusiveAfter = timelineItemCursor(fresh[fresh.length - 1]!);
+    scanEnd = exclusiveAfter;
+    reachedLimit = batch.reachedLimit;
+    if (!reachedLimit) {
+      exhausted = true;
+      break;
+    }
+    if (matched.length > pageSize) break;
+  }
+
+  const items = matched.slice(0, pageSize);
+  const truncated = matched.length > pageSize;
+  const hitScanBudget = !exhausted && !truncated && batches >= maxBatches && reachedLimit;
+  let nextCursor: FamilyHistoryCursor | null = null;
+  if (truncated && items.length > 0) {
+    nextCursor = timelineItemCursor(items[items.length - 1]!);
+  } else if (hitScanBudget && scanEnd) {
+    // Continue the stream after the last scanned row so sparse search can resume.
+    nextCursor = scanEnd;
+  }
+
+  return {
+    items,
+    nextCursor,
+    hasMore: Boolean(nextCursor),
+  };
 }
 
 export async function listHouseholdNeonatalRecords(supabase: SupabaseClient, householdId: string, limit = 500) {

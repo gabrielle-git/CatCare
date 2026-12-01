@@ -427,7 +427,7 @@ describe("clinical attachment polish wiring", () => {
     assert.match(records, /loadHealthAttachmentCounts/);
     assert.match(records, /\.in\("health_record_id"/);
     assert.doesNotMatch(records, /countHealthRecordAttachments\(/);
-    assert.match(historico, /listHouseholdTimeline|FamilyHistoryPanel|TimelineList/);
+    assert.match(historico, /listHouseholdHistoryPage|listHouseholdTimeline|FamilyHistoryPanel|TimelineList/);
     assert.match(petHistorico, /listPetTimeline|TimelineList/);
   });
 
